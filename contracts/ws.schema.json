@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AscendConnectWsEnvelope",
+  "description": "Shared contract between FastAPI (publisher) and Rust Gateway (subscriber/fanout).",
+  "type": "object",
+  "required": ["v", "type", "conversation_id"],
+  "properties": {
+    "v": { "type": "integer", "const": 1 },
+    "type": { "type": "string", "enum": ["message", "typing", "presence", "member_removed"] },
+    "conversation_id": { "type": "string" },
+    "message": {
+      "type": "object",
+      "required": ["id", "sender_id", "body", "client_id", "created_at"],
+      "properties": {
+        "id": { "type": "integer" },
+        "sender_id": { "type": "string" },
+        "body": { "type": "string" },
+        "client_id": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" }
+      }
+    }
+  }
+}

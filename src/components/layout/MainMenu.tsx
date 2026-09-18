@@ -8,6 +8,7 @@ import { motion } from "framer-motion";
 import {
   TrendingUp, Map, BarChart2, FileText,
   Briefcase, GraduationCap, LogOut, Plus, ArrowRight,
+  Compass, MessageSquare, Shield,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -74,6 +75,39 @@ const menuItems = [
     border: "border-cyan-500/20 hover:border-cyan-500/40",
     iconColor: "text-cyan-400",
     glow: "hover:shadow-cyan-500/10",
+    requiresRoadmap: false,
+  },
+  {
+    label: "Events & Teams",
+    description: "Find nearby hackathons & form teams",
+    href: "/events",
+    icon: Compass,
+    gradient: "from-indigo-500/20 to-indigo-600/5",
+    border: "border-indigo-500/20 hover:border-indigo-500/40",
+    iconColor: "text-indigo-400",
+    glow: "hover:shadow-indigo-500/10",
+    requiresRoadmap: false,
+  },
+  {
+    label: "Messages",
+    description: "Team chat & message requests",
+    href: "/messages",
+    icon: MessageSquare,
+    gradient: "from-pink-500/20 to-pink-600/5",
+    border: "border-pink-500/20 hover:border-pink-500/40",
+    iconColor: "text-pink-400",
+    glow: "hover:shadow-pink-500/10",
+    requiresRoadmap: false,
+  },
+  {
+    label: "Privacy & Data",
+    description: "DPDP consents, coarse location & export",
+    href: "/settings/privacy",
+    icon: Shield,
+    gradient: "from-teal-500/20 to-teal-600/5",
+    border: "border-teal-500/20 hover:border-teal-500/40",
+    iconColor: "text-teal-400",
+    glow: "hover:shadow-teal-500/10",
     requiresRoadmap: false,
   },
 ];

@@ -23,6 +23,12 @@ const toolLinks = [
   { label: "Interview Prep", href: "/tools/interview-prep" },
 ];
 
+const connectLinks = [
+  { label: "Events", href: "/events" },
+  { label: "Messages", href: "/messages" },
+  { label: "Privacy", href: "/settings/privacy" },
+];
+
 export function Navbar({ email }: NavbarProps) {
   const router = useRouter();
   const pathname = usePathname();
@@ -74,6 +80,21 @@ export function Navbar({ email }: NavbarProps) {
               )}
             >
               {tab.label}
+            </Link>
+          ))}
+
+          {connectLinks.map((link) => (
+            <Link
+              key={link.href}
+              href={link.href}
+              className={cn(
+                "rounded-md px-3 py-1.5 text-sm font-medium transition-colors",
+                pathname.startsWith(link.href)
+                  ? "bg-muted text-foreground"
+                  : "text-muted-foreground hover:text-foreground hover:bg-muted/50"
+              )}
+            >
+              {link.label}
             </Link>
           ))}
 

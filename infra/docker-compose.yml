@@ -1,0 +1,62 @@
+services:
+  postgres:
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_USER: ascend
+      POSTGRES_PASSWORD: ascend_dev_password
+      POSTGRES_DB: ascend
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ../supabase/migrations:/docker-entrypoint-initdb.d:ro
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  api:
+    build:
+      context: ..
+      dockerfile: services/api/Dockerfile
+    environment:
+      REDIS_URL: redis://redis:6379
+      # Uncomment to enable live Postgres RLS mode (Supabase or local postgres):
+      # DATABASE_URL: postgresql://ascend:ascend_dev_password@postgres:5432/ascend
+      # SUPABASE_JWT_SECRET: your-jwt-secret
+    ports:
+      - "8000:8000"
+    depends_on:
+      - redis
+      - postgres
+
+  gateway:
+    build:
+      context: ..
+      dockerfile: services/gateway/Dockerfile
+    environment:
+      REDIS_URL: redis://redis:6379
+      API_URL: http://api:8000
+      DEV_AUTH_BYPASS: "1"
+      PORT: "8080"
+    ports:
+      - "8080:8080"
+    depends_on:
+      - redis
+      - api
+
+  worker:
+    build:
+      context: ..
+      dockerfile: services/worker/Dockerfile
+    environment:
+      API_URL: http://api:8000
+      REDIS_URL: redis://redis:6379
+      EVENT_FEEDS: ""
+    depends_on:
+      - api
+      - redis
+
+volumes:
+  pgdata:

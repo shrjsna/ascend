@@ -1,0 +1,13 @@
+[project]
+name = "ascend-match"
+version = "0.1.0"
+description = "Graph + vector team matching and resume/JD matching for Ascend (reference implementation)"
+requires-python = ">=3.12"
+dependencies = ["numpy>=2.0", "scipy>=1.13"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

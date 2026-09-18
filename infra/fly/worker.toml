@@ -1,0 +1,10 @@
+app = "ascend-connect-worker"
+primary_region = "bom"
+
+[build]
+  dockerfile = "../../services/worker/Dockerfile"
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory_mb = 256
