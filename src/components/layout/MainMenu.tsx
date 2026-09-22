@@ -116,6 +116,7 @@ export function MainMenu({ email, targetRole, currentRole, hasRoadmap, completed
   const router = useRouter();
 
   useEffect(() => {
+    if (!process.env.NEXT_PUBLIC_SUPABASE_URL) return;
     async function handleUnload() {
       const supabase = createClient();
       await supabase.auth.signOut();
@@ -125,8 +126,10 @@ export function MainMenu({ email, targetRole, currentRole, hasRoadmap, completed
   }, []);
 
   async function handleSignOut() {
-    const supabase = createClient();
-    await supabase.auth.signOut();
+    if (process.env.NEXT_PUBLIC_SUPABASE_URL) {
+      const supabase = createClient();
+      await supabase.auth.signOut();
+    }
     router.push("/auth/sign-in");
   }
 

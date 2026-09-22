@@ -1,7 +1,10 @@
 import { redirect } from "next/navigation";
-import { createClient } from "@/lib/supabase/server";
+import { createClient, isSupabaseConfigured } from "@/lib/supabase/server";
 
 export default async function Home() {
+  if (!isSupabaseConfigured()) {
+    redirect("/home");
+  }
   const supabase = await createClient();
   const {
     data: { session },

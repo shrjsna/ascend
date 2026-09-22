@@ -46,8 +46,10 @@ export function Navbar({ email }: NavbarProps) {
   }, []);
 
   async function handleSignOut() {
-    const supabase = createClient();
-    await supabase.auth.signOut();
+    if (process.env.NEXT_PUBLIC_SUPABASE_URL) {
+      const supabase = createClient();
+      await supabase.auth.signOut();
+    }
     router.push("/auth/sign-in");
     router.refresh();
   }

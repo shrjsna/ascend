@@ -54,7 +54,10 @@ from .schemas import (
     JdMatchRequest,
     JoinRequestCreate,
     LocationUpdate,
+    LoginRequest,
     MessageCreate,
+    ProfileUpdate,
+    RegisterRequest,
     ReportCreate,
     RsvpRequest,
     TeamCreate,
@@ -82,28 +85,83 @@ app.add_middleware(
 )
 
 
+LOCAL_JWT_SECRET = os.getenv("LOCAL_JWT_SECRET", "ascend-local-dev-jwt-secret-change-in-prod")
+
+
+def _issue_local_jwt(user_id: str, username: str) -> str:
+    return jwt.encode({"sub": user_id, "username": username, "role": "authenticated"}, LOCAL_JWT_SECRET, algorithm="HS256")
+
+
 def current_user(
     authorization: str | None = Header(default=None),
     x_user_id: str | None = Header(default=None),
 ) -> str:
-    """Resolve authenticated user id.
-
-    In production with SUPABASE_JWT_SECRET set, verifies the Bearer JWT.
-    In local working-model mode, accepts X-User-Id (defaulting to 'u-demo').
-    """
-    secret = os.getenv("SUPABASE_JWT_SECRET")
-    if authorization and authorization.startswith("Bearer ") and secret:
-        token = authorization.split(" ", 1)[1]
-        try:
-            payload = jwt.decode(token, secret, algorithms=["HS256"], options={"verify_aud": False})
-            return str(payload["sub"])
-        except jwt.PyJWTError as exc:
-            raise HTTPException(401, detail="INVALID_TOKEN") from exc
+    """Resolve authenticated user id from Bearer JWT (Supabase or local multi-user JWT) or X-User-Id."""
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization.split(" ", 1)[1].strip()
+        for secret in [os.getenv("SUPABASE_JWT_SECRET"), LOCAL_JWT_SECRET]:
+            if not secret:
+                continue
+            try:
+                payload = jwt.decode(token, secret, algorithms=["HS256"], options={"verify_aud": False})
+                uid = str(payload["sub"])
+                if uid not in store.profiles:
+                    store.usernames[uid] = str(payload.get("username", uid))
+                    store.profiles[uid] = UserProfile(Person(uid, {"python": 0.6}))
+                return uid
+            except jwt.PyJWTError:
+                continue
+        raise HTTPException(401, detail="INVALID_TOKEN")
     uid = x_user_id or "u-demo"
     if uid not in store.profiles:
         store.usernames[uid] = uid
         store.profiles[uid] = UserProfile(Person(uid, {"python": 0.6}))
     return uid
+
+
+# ------------------------------------------------------------------ Multi-User Auth & Profile
+
+@app.post("/api/auth/register", status_code=201)
+def register(body: RegisterRequest):
+    try:
+        user = store.register_user(
+            body.email, body.password, body.username, body.college,
+            body.skills, body.target_skills, body.goals, body.level,
+        )
+    except ValueError as exc:
+        raise HTTPException(409, detail=str(exc)) from exc
+    return {"token": _issue_local_jwt(user["id"], user["username"]), "user": user}
+
+
+@app.post("/api/auth/login")
+def login(body: LoginRequest):
+    try:
+        user = store.authenticate_user(body.email, body.password)
+    except PermissionError as exc:
+        raise HTTPException(401, detail=str(exc)) from exc
+    return {"token": _issue_local_jwt(user["id"], user["username"]), "user": user}
+
+
+@app.get("/api/auth/me")
+def get_me(user_id: str = Depends(current_user)):
+    return store.user_summary(user_id)
+
+
+@app.put("/api/profile/me")
+def update_my_profile(body: ProfileUpdate, user_id: str = Depends(current_user)):
+    return store.update_user_profile(
+        user_id, body.username, body.college, body.skills, body.target_skills, body.goals, body.level
+    )
+
+
+@app.get("/api/skills")
+def list_skills():
+    return {
+        "skills": [
+            {"slug": slug, "name": store.graph.names[slug], "category": str(store.graph.category[i])}
+            for i, slug in enumerate(store.graph.slugs)
+        ]
+    }
 
 
 @app.get("/health")
@@ -376,8 +434,46 @@ def create_join_request(team_id: str, body: JoinRequestCreate, user_id: str = De
         raise HTTPException(403, detail="FORBIDDEN")
     rid = f"req-{uuid.uuid4().hex[:8]}"
     store.join_requests[rid] = JoinRequestRecord(rid, team_id, user_id, body.message)
-    store.enqueue_outbox("team.join_requested", {"request_id": rid, "team_id": team_id, "to": team.owner_id, "from": user_id})
+    store.enqueue_outbox("team.join_requested", {
+        "request_id": rid, "team_id": team_id, "team_name": team.name,
+        "to": team.owner_id, "from": user_id, "from_name": store.usernames.get(user_id, user_id),
+    })
+    store.deliver_outbox()
     return {"id": rid, "team_id": team_id, "status": "pending"}
+
+
+@app.get("/api/teams/{team_id}/join-requests")
+def list_team_join_requests(team_id: str, user_id: str = Depends(current_user)):
+    team = store.teams.get(team_id)
+    if not team:
+        raise HTTPException(404, detail="TEAM_NOT_FOUND")
+    if team.owner_id != user_id:
+        raise HTTPException(403, detail="FORBIDDEN")
+    reqs = []
+    for r in store.join_requests.values():
+        if r.team_id != team_id:
+            continue
+        p = store.profiles.get(r.user_id)
+        reqs.append({
+            "id": r.id, "team_id": r.team_id, "user_id": r.user_id,
+            "username": store.usernames.get(r.user_id, r.user_id),
+            "college": p.person.college if p else "",
+            "skills": list(p.person.skills.keys()) if p else [],
+            "message": r.message, "status": r.status,
+        })
+    return {"requests": reqs}
+
+
+@app.post("/api/join-requests/{request_id}/decline")
+def decline_join_request(request_id: str, user_id: str = Depends(current_user)):
+    req = store.join_requests.get(request_id)
+    if not req or req.status != "pending":
+        raise HTTPException(404, detail="REQUEST_NOT_FOUND")
+    team = store.teams.get(req.team_id)
+    if not team or team.owner_id != user_id:
+        raise HTTPException(403, detail="FORBIDDEN")
+    req.status = "declined"
+    return {"id": request_id, "status": "declined"}
 
 
 @app.post("/api/join-requests/{request_id}/accept")
@@ -394,7 +490,9 @@ async def accept_join_request(request_id: str, user_id: str = Depends(current_us
                 raise HTTPException(404, detail=msg) from exc
             raise HTTPException(409, detail=msg) from exc
     try:
-        return await store.accept_join_request(request_id, user_id)
+        res = await store.accept_join_request(request_id, user_id)
+        store.deliver_outbox()
+        return res
     except KeyError as exc:
         raise HTTPException(404, detail=str(exc.args[0])) from exc
     except PermissionError as exc:
@@ -409,6 +507,7 @@ async def accept_join_request(request_id: str, user_id: str = Depends(current_us
 def create_dm_request(body: DmRequestCreate, user_id: str = Depends(current_user)):
     try:
         conv = store.request_dm(user_id, body.target_user_id, body.intro)
+        store.deliver_outbox()
         return {"conversation_id": conv.id, "status": conv.status}
     except PermissionError as exc:
         raise HTTPException(403, detail=str(exc.args[0])) from exc
@@ -420,6 +519,7 @@ def create_dm_request(body: DmRequestCreate, user_id: str = Depends(current_user
 def respond_dm_request(conversation_id: str, body: DmRespondRequest, user_id: str = Depends(current_user)):
     try:
         conv = store.respond_dm(conversation_id, user_id, body.accept)
+        store.deliver_outbox()
         return {"conversation_id": conv.id, "status": conv.status}
     except KeyError as exc:
         raise HTTPException(404, detail=str(exc.args[0])) from exc
@@ -429,13 +529,32 @@ def respond_dm_request(conversation_id: str, body: DmRespondRequest, user_id: st
 
 @app.get("/api/conversations")
 def list_conversations(user_id: str = Depends(current_user)):
-    return {
-        "conversations": [
-            {"id": c.id, "kind": c.kind, "status": c.status, "members": sorted(c.members),
-             "event_id": c.event_id, "team_id": c.team_id}
-            for c in store.conversations.values() if user_id in c.members
-        ]
-    }
+    items = []
+    for c in store.conversations.values():
+        if user_id not in c.members:
+            continue
+        if any(store.social.is_blocked(user_id, m) for m in c.members if m != user_id):
+            continue
+        if c.kind == "dm":
+            other = next((m for m in c.members if m != user_id), user_id)
+            title = store.usernames.get(other, other)
+        elif c.kind == "team" and c.team_id and c.team_id in store.teams:
+            title = f"Team · {store.teams[c.team_id].name}"
+        elif c.kind == "event" and c.event_id and c.event_id in store.event_engine.events:
+            title = f"Event · {store.event_engine.events[c.event_id].title}"
+        else:
+            title = c.id
+        msgs = store.messages.get(c.id, [])
+        last_body = msgs[-1].body if msgs else ""
+        items.append({
+            "id": c.id, "kind": c.kind, "status": c.status, "title": title,
+            "created_by": c.created_by,
+            "is_incoming_request": c.kind == "dm" and c.status == "pending" and c.created_by != user_id,
+            "members": [{"id": m, "username": store.usernames.get(m, m)} for m in sorted(c.members)],
+            "event_id": c.event_id, "team_id": c.team_id,
+            "last_message": last_body,
+        })
+    return {"conversations": items}
 
 
 @app.get("/api/messages")
@@ -443,8 +562,11 @@ def get_messages(conversation_id: str, after: int = Query(0, ge=0), user_id: str
     conv = store.conversations.get(conversation_id)
     if not conv or user_id not in conv.members:
         raise HTTPException(403, detail="FORBIDDEN")
-    msgs = [m.__dict__ for m in store.messages.get(conversation_id, []) if m.id > after]
-    return {"conversation_id": conversation_id, "messages": msgs}
+    msgs = [
+        {**m.__dict__, "sender_name": store.usernames.get(m.sender_id, m.sender_id)}
+        for m in store.messages.get(conversation_id, []) if m.id > after
+    ]
+    return {"conversation_id": conversation_id, "status": conv.status, "messages": msgs}
 
 
 @app.post("/api/messages", status_code=201)
@@ -465,9 +587,24 @@ async def post_message(body: MessageCreate, user_id: str = Depends(current_user)
 
 
 @app.websocket("/ws/{conversation_id}")
-async def chat_ws(ws: WebSocket, conversation_id: str, user_id: str = Query("u-demo")):
+async def chat_ws(
+    ws: WebSocket,
+    conversation_id: str,
+    token: str | None = Query(default=None),
+    user_id: str = Query("u-demo"),
+):
+    resolved_uid = user_id
+    if token:
+        for secret in [os.getenv("SUPABASE_JWT_SECRET"), LOCAL_JWT_SECRET]:
+            if not secret:
+                continue
+            try:
+                resolved_uid = str(jwt.decode(token, secret, algorithms=["HS256"], options={"verify_aud": False})["sub"])
+                break
+            except jwt.PyJWTError:
+                continue
     conv = store.conversations.get(conversation_id)
-    if not conv or user_id not in conv.members:
+    if not conv or resolved_uid not in conv.members:
         await ws.close(code=4003)
         return
     await ws.accept()

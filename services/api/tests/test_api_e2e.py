@@ -169,3 +169,57 @@ def test_internal_gateway_can_join_authorization():
     # outsider -> forbidden
     denied = client.get("/internal/conversations/team-team-blr-1/can-join", headers={"X-User-Id": "u-outsider"})
     assert denied.status_code == 403
+
+
+def test_two_real_users_register_form_team_and_chat():
+    # Two real users register with unique emails & passwords (JWT auth)
+    e_a = f"shree-{uuid.uuid4().hex[:6]}@example.com"
+    e_b = f"ananya-{uuid.uuid4().hex[:6]}@example.com"
+    reg_a = client.post("/api/auth/register", json={
+        "email": e_a, "password": "secret123", "username": "Shree", "college": "RVCE",
+        "skills": {"react": 0.9, "typescript": 0.8},
+    })
+    reg_b = client.post("/api/auth/register", json={
+        "email": e_b, "password": "secret123", "username": "Ananya", "college": "IIITB",
+        "skills": {"python": 0.9, "pytorch": 0.9, "docker": 0.8},
+    })
+    assert reg_a.status_code == 201 and reg_b.status_code == 201
+    tok_a, uid_a = reg_a.json()["token"], reg_a.json()["user"]["id"]
+    tok_b, uid_b = reg_b.json()["token"], reg_b.json()["user"]["id"]
+    h_a = {"Authorization": f"Bearer {tok_a}"}
+    h_b = {"Authorization": f"Bearer {tok_b}"}
+
+    # Verify login works with the registered password
+    assert client.post("/api/auth/login", json={"email": e_a, "password": "secret123"}).status_code == 200
+    assert client.post("/api/auth/login", json={"email": e_a, "password": "wrong"}).status_code == 401
+
+    # Both RSVP to the Bengaluru AI Hackathon
+    evs = client.get("/api/events/nearby", params={"radius_km": 50}, headers=h_a).json()["items"]
+    ev_id = evs[0]["id"]
+    assert client.post(f"/api/events/{ev_id}/rsvp", json={"visibility": "attendees"}, headers=h_a).status_code == 200
+    assert client.post(f"/api/events/{ev_id}/rsvp", json={"visibility": "attendees"}, headers=h_b).status_code == 200
+
+    # Shree creates a team; Ananya requests to join; Shree sees pending request & accepts
+    t = client.post("/api/teams", json={
+        "event_id": ev_id, "name": "RealCollab", "capacity": 3,
+        "roles": [{"name": "fe", "skills": {"react": 1.0}}, {"name": "ml", "skills": {"pytorch": 1.0, "python": 0.8}}],
+    }, headers=h_a).json()
+    jr = client.post(f"/api/teams/{t['id']}/join-requests", json={"message": "ML dev here!"}, headers=h_b).json()
+
+    inbox = client.get(f"/api/teams/{t['id']}/join-requests", headers=h_a).json()["requests"]
+    assert any(r["id"] == jr["id"] and r["username"] == "Ananya" for r in inbox)
+
+    acc = client.post(f"/api/join-requests/{jr['id']}/accept", headers=h_a)
+    assert acc.status_code == 200 and acc.json()["member_count"] == 2
+
+    # Both can now exchange messages in the team chat & see real sender names
+    conv_id = t["conversation_id"]
+    m1 = client.post("/api/messages", json={"conversation_id": conv_id, "body": "Welcome Ananya!", "client_id": str(uuid.uuid4())}, headers=h_a)
+    m2 = client.post("/api/messages", json={"conversation_id": conv_id, "body": "Excited to build!", "client_id": str(uuid.uuid4())}, headers=h_b)
+    assert m1.status_code == 201 and m2.status_code == 201
+    hist = client.get("/api/messages", params={"conversation_id": conv_id}, headers=h_b).json()["messages"]
+    assert [m["sender_name"] for m in hist] == ["Shree", "Ananya"]
+
+    # Ananya received the team.joined notification automatically
+    notifs_b = client.get("/api/notifications", headers=h_b).json()["notifications"]
+    assert any(n["type"] == "team.joined" for n in notifs_b)

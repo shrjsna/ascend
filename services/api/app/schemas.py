@@ -8,6 +8,31 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
+class RegisterRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=120)
+    password: str = Field(min_length=4, max_length=128)
+    username: str = Field(min_length=2, max_length=60)
+    college: str = ""
+    skills: dict[str, float] = Field(default_factory=lambda: {"python": 0.7})
+    target_skills: dict[str, float] = Field(default_factory=dict)
+    goals: dict[str, float] = Field(default_factory=lambda: {"win": 0.6, "learn": 0.4})
+    level: int = Field(default=1, ge=0, le=4)
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class ProfileUpdate(BaseModel):
+    username: str = Field(min_length=2, max_length=60)
+    college: str = ""
+    skills: dict[str, float] = Field(default_factory=dict)
+    target_skills: dict[str, float] = Field(default_factory=dict)
+    goals: dict[str, float] = Field(default_factory=lambda: {"win": 0.6, "learn": 0.4})
+    level: int = Field(default=1, ge=0, le=4)
+
+
 class LocationUpdate(BaseModel):
     lat: float = Field(ge=-90, le=90)
     lng: float = Field(ge=-180, le=180)

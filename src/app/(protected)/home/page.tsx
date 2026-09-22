@@ -1,9 +1,22 @@
-import { createClient } from "@/lib/supabase/server";
+import { createClient, isSupabaseConfigured } from "@/lib/supabase/server";
 import { redirect } from "next/navigation";
 import { MainMenu } from "@/components/layout/MainMenu";
 import type { Ladder, ProgressRecord } from "@/types";
 
 export default async function HomePage() {
+  if (!isSupabaseConfigured()) {
+    return (
+      <MainMenu
+        email="aarav@ascend.local"
+        targetRole="ML & Systems Engineer"
+        currentRole="CS Student"
+        hasRoadmap={false}
+        completedCount={0}
+        totalCount={0}
+      />
+    );
+  }
+
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) redirect("/auth/sign-in");

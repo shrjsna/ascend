@@ -48,6 +48,8 @@ from ascend_match import (  # noqa: E402
     learn_team_weights,
 )
 
+from .local_db import LocalPersistence, verify_password
+
 
 @dataclass
 class AttendeeRecord:
@@ -144,8 +146,10 @@ class AscendStore:
 
         # Realtime room subscribers (used by built-in WS endpoint; mirrors Rust gateway)
         self.ws_rooms: dict[str, set[asyncio.Queue]] = {}
+        self.local_db = LocalPersistence()
 
         self._seed()
+        self._load_persisted_users()
 
     # ------------------------------------------------------------------ helpers
     def _lock_for_team(self, team_id: str) -> asyncio.Lock:
@@ -270,6 +274,12 @@ class AscendStore:
         if not shared:
             raise PermissionError("NO_SHARED_EVENT")
 
+        # Reuse existing 1-on-1 DM thread between this pair (like WhatsApp / Instagram)
+        pair = {sender_id, target_id}
+        for existing in self.conversations.values():
+            if existing.kind == "dm" and existing.members == pair and existing.status != "declined":
+                return existing
+
         cid = f"dm-{uuid.uuid4().hex[:10]}"
         conv = ConversationRecord(id=cid, kind="dm", members={sender_id, target_id},
                                   status="pending", created_by=sender_id)
@@ -299,7 +309,8 @@ class AscendStore:
         if any(self.social.is_blocked(sender_id, m) for m in conv.members if m != sender_id):
             raise PermissionError("BLOCKED")
         msg = self._insert_message(conv_id, sender_id, body, client_id)
-        envelope = {"v": 1, "type": "message", "conversation_id": conv_id, "message": msg.__dict__}
+        payload_msg = {**msg.__dict__, "sender_name": self.usernames.get(sender_id, sender_id)}
+        envelope = {"v": 1, "type": "message", "conversation_id": conv_id, "message": payload_msg}
         # Fan out to local WebSocket listeners and (when configured) Redis pub/sub -> Rust gateway
         for q in list(self.ws_rooms.get(conv_id, ())):
             try:
@@ -435,6 +446,96 @@ class AscendStore:
         )
         self._insert_message(f"team-{team_id}", "u-rohan",
                              "Hey! Backend & Docker are ready. Let's pick an ML + Design teammate.", str(uuid.uuid4()))
+
+    def _load_persisted_users(self):
+        # Ensure seeded demo users exist in SQLite so people can log in with email/password too
+        demo_emails = {
+            "u-demo": "aarav@ascend.local",
+            "u-alice": "alice@ascend.local",
+            "u-rohan": "rohan@ascend.local",
+            "u-meera": "meera@ascend.local",
+        }
+        now = datetime.now(timezone.utc).isoformat()
+        for uid, email in demo_emails.items():
+            if not self.local_db.get_user_by_email(email) and uid in self.profiles:
+                p = self.profiles[uid]
+                self.local_db.create_user(
+                    uid, email, self.usernames[uid], "demo1234", p.person.college or "",
+                    p.person.skills, p.target_skills, p.person.goals, p.person.level, now,
+                )
+        # Load any previously registered real users from SQLite
+        for u in self.local_db.list_users():
+            uid = u["id"]
+            self.usernames[uid] = u["username"]
+            if uid not in self.profiles:
+                self.profiles[uid] = UserProfile(
+                    person=Person(uid, u["skills"], goals=u["goals"], level=u["level"],
+                                  college=u["college"], commitment_hours=15,
+                                  availability=frozenset(range(138, 152))),
+                    target_skills=u["target_skills"],
+                )
+                self.location_opt_in[uid] = True
+
+    def register_user(self, email: str, password: str, username: str, college: str,
+                      skills: dict[str, float], target_skills: dict[str, float],
+                      goals: dict[str, float], level: int) -> dict[str, Any]:
+        if self.local_db.get_user_by_email(email):
+            raise ValueError("EMAIL_ALREADY_REGISTERED")
+        uid = f"u-{uuid.uuid4().hex[:10]}"
+        now = datetime.now(timezone.utc).isoformat()
+        self.local_db.create_user(uid, email, username, password, college, skills, target_skills, goals, level, now)
+        self.usernames[uid] = username.strip()
+        self.profiles[uid] = UserProfile(
+            person=Person(uid, skills, goals=goals, level=level, college=college,
+                          commitment_hours=15, availability=frozenset(range(138, 152))),
+            target_skills=target_skills,
+        )
+        self.location_opt_in[uid] = True
+        return self.user_summary(uid, email.lower().strip())
+
+    def authenticate_user(self, email: str, password: str) -> dict[str, Any]:
+        row = self.local_db.get_user_by_email(email)
+        if not row or not verify_password(password, row["password_hash"]):
+            raise PermissionError("INVALID_CREDENTIALS")
+        uid = row["id"]
+        if uid not in self.profiles:
+            self._load_persisted_users()
+        return self.user_summary(uid, row["email"])
+
+    def update_user_profile(self, uid: str, username: str, college: str,
+                            skills: dict[str, float], target_skills: dict[str, float],
+                            goals: dict[str, float], level: int) -> dict[str, Any]:
+        self.usernames[uid] = username.strip()
+        prof = self.profiles.get(uid)
+        if prof:
+            prof.person.skills = dict(skills)
+            prof.person.college = college
+            prof.person.goals = dict(goals)
+            prof.person.level = level
+            prof.target_skills = dict(target_skills)
+        else:
+            self.profiles[uid] = UserProfile(
+                person=Person(uid, skills, goals=goals, level=level, college=college,
+                              commitment_hours=15, availability=frozenset(range(138, 152))),
+                target_skills=target_skills,
+            )
+        self.local_db.update_profile(uid, username.strip(), college, skills, target_skills, goals, level)
+        self.team_scorer.invalidate()
+        return self.user_summary(uid)
+
+    def user_summary(self, uid: str, email: str = "") -> dict[str, Any]:
+        prof = self.profiles[uid]
+        return {
+            "id": uid,
+            "email": email,
+            "username": self.usernames.get(uid, uid),
+            "college": prof.person.college or "",
+            "skills": prof.person.skills,
+            "target_skills": prof.target_skills,
+            "past_work_skills": prof.past_work_skills,
+            "goals": prof.person.goals,
+            "level": prof.person.level,
+        }
 
 
 store = AscendStore()
