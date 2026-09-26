@@ -223,3 +223,15 @@ def test_two_real_users_register_form_team_and_chat():
     # Ananya received the team.joined notification automatically
     notifs_b = client.get("/api/notifications", headers=h_b).json()["notifications"]
     assert any(n["type"] == "team.joined" for n in notifs_b)
+
+    # Search by exact User ID and send a 1-on-1 DM request directly
+    found = client.get("/api/users/search", params={"q": uid_b}, headers=h_a).json()["users"]
+    assert len(found) == 1 and found[0]["user_id"] == uid_b
+    dm = client.post("/api/dm/requests", json={"target_user_id": uid_b, "intro": "Hey via User ID!"}, headers=h_a)
+    assert dm.status_code == 201 and dm.json()["status"] == "pending"
+    dm_cid = dm.json()["conversation_id"]
+    # Ananya sees it as an incoming request, accepts, and both chat 1-on-1
+    convs_b = client.get("/api/conversations", headers=h_b).json()["conversations"]
+    assert any(c["id"] == dm_cid and c["is_incoming_request"] for c in convs_b)
+    assert client.post(f"/api/dm/{dm_cid}/respond", json={"accept": True}, headers=h_b).json()["status"] == "active"
+    assert client.post("/api/messages", json={"conversation_id": dm_cid, "body": "Hi Shree!", "client_id": str(uuid.uuid4())}, headers=h_b).status_code == 201

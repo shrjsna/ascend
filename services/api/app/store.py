@@ -264,15 +264,10 @@ class AscendStore:
     def request_dm(self, sender_id: str, target_id: str, intro: str) -> ConversationRecord:
         if sender_id == target_id:
             raise ValueError("INVALID_TARGET")
+        if target_id not in self.profiles:
+            raise KeyError("USER_NOT_FOUND")
         if self.social.is_blocked(sender_id, target_id):
             raise PermissionError("FORBIDDEN")
-        # Must share at least one event where target is visible
-        shared = any(
-            sender_id in att and target_id in att and att[target_id].visibility == "attendees"
-            for att in self.attendees.values()
-        )
-        if not shared:
-            raise PermissionError("NO_SHARED_EVENT")
 
         # Reuse existing 1-on-1 DM thread between this pair (like WhatsApp / Instagram)
         pair = {sender_id, target_id}
@@ -285,8 +280,46 @@ class AscendStore:
                                   status="pending", created_by=sender_id)
         self.conversations[cid] = conv
         self._insert_message(cid, sender_id, intro, str(uuid.uuid4()))
-        self.enqueue_outbox("dm.requested", {"conversation_id": cid, "from": sender_id, "to": target_id})
+        self.enqueue_outbox("dm.requested", {
+            "conversation_id": cid, "from": sender_id,
+            "from_name": self.usernames.get(sender_id, sender_id), "to": target_id,
+        })
         return conv
+
+    def search_users(self, viewer_id: str, query: str, limit: int = 15) -> list[dict[str, Any]]:
+        q = query.strip().lower()
+        results: list[dict[str, Any]] = []
+        for uid, prof in self.profiles.items():
+            if uid == viewer_id or self.social.is_blocked(viewer_id, uid):
+                continue
+            uname = self.usernames.get(uid, uid)
+            college = prof.person.college or ""
+            skills = list(prof.person.skills.keys())
+            if q:
+                haystack = f"{uid} {uname} {college} {' '.join(skills)}".lower()
+                if q not in haystack:
+                    continue
+            # Check if a 1-on-1 DM already exists
+            dm_id, dm_status = None, None
+            pair = {viewer_id, uid}
+            for c in self.conversations.values():
+                if c.kind == "dm" and c.members == pair and c.status != "declined":
+                    dm_id, dm_status = c.id, c.status
+                    break
+            exact = uid.lower() == q or uname.lower() == q
+            results.append({
+                "user_id": uid,
+                "username": uname,
+                "college": college,
+                "skills": skills,
+                "dm_id": dm_id,
+                "dm_status": dm_status,
+                "_exact": exact,
+            })
+        results.sort(key=lambda r: (not r["_exact"], r["username"].lower()))
+        for r in results:
+            r.pop("_exact", None)
+        return results[:limit]
 
     def respond_dm(self, conv_id: str, actor_id: str, accept: bool) -> ConversationRecord:
         conv = self.conversations.get(conv_id)

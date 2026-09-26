@@ -19,6 +19,8 @@ import {
   Star,
   Sparkles,
   LogOut,
+  Search,
+  Copy,
 } from "lucide-react";
 
 export type ConnectTab = "events" | "teams" | "chat" | "jd" | "privacy";
@@ -92,6 +94,15 @@ type Suggestion = {
   candidate_fit: number;
   role: string | null;
   reasons: string[];
+};
+
+type UserSearchHit = {
+  user_id: string;
+  username: string;
+  college: string;
+  skills: string[];
+  dm_id: string | null;
+  dm_status: string | null;
 };
 
 type ConvItem = {
@@ -228,6 +239,9 @@ export function ConnectWorkspace({ initialTab = "events" }: { initialTab?: Conne
   const [conversations, setConversations] = useState<ConvItem[]>([]);
   const [chatFilter, setChatFilter] = useState<"primary" | "requests">("primary");
   const [activeConvId, setActiveConvId] = useState("");
+  const [userSearchQ, setUserSearchQ] = useState("");
+  const [userSearchResults, setUserSearchResults] = useState<UserSearchHit[]>([]);
+  const [dmIntro, setDmIntro] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState("");
   const [wsConnected, setWsConnected] = useState(false);
@@ -564,9 +578,26 @@ export function ConnectWorkspace({ initialTab = "events" }: { initialTab?: Conne
     }
   };
 
+  // Search users by ID / name / skill
+  const searchUsers = useCallback(
+    async (q: string) => {
+      try {
+        const r = await fetch(`${api}/users/search?q=${encodeURIComponent(q)}`, { headers: authHeaders(false) });
+        if (r.ok) setUserSearchResults((await r.json()).users || []);
+      } catch {
+        // ignore transient errors
+      }
+    },
+    [api, authHeaders]
+  );
+
+  useEffect(() => {
+    if (tab === "chat") searchUsers(userSearchQ);
+  }, [tab, userSearchQ, searchUsers]);
+
   // DM requests & Safety
-  const handleSendDmRequest = async (targetUserId: string, username: string) => {
-    const intro = `Hey ${username}! Saw you're attending the event — want to collaborate?`;
+  const handleSendDmRequest = async (targetUserId: string, username: string, customIntro?: string) => {
+    const intro = (customIntro || dmIntro).trim() || `Hey ${username}! Want to connect on Ascend?`;
     const r = await fetch(`${api}/dm/requests`, {
       method: "POST",
       headers: authHeaders(true),
@@ -574,9 +605,12 @@ export function ConnectWorkspace({ initialTab = "events" }: { initialTab?: Conne
     });
     if (r.ok) {
       const d = await r.json();
-      notify(`Message request sent to ${username}`);
+      setDmIntro("");
+      notify(d.status === "active" ? `Opened chat with ${username}` : `Message request sent to ${username}`);
       setActiveConvId(d.conversation_id);
       setTab("chat");
+      fetchConversations();
+      searchUsers(userSearchQ);
     } else {
       notify((await r.json()).detail || "Could not send message request");
     }
@@ -784,12 +818,28 @@ export function ConnectWorkspace({ initialTab = "events" }: { initialTab?: Conne
               {(me?.username || "A")[0].toUpperCase()}
             </div>
             <div>
-              <p className="text-sm font-semibold text-foreground">
-                {me?.username || "Connecting..."}{" "}
-                <span className="text-xs font-normal text-muted-foreground">
-                  {me?.college ? `· ${me.college}` : ""}
-                </span>
-              </p>
+              <div className="flex items-center gap-2 flex-wrap">
+                <p className="text-sm font-semibold text-foreground">
+                  {me?.username || "Connecting..."}{" "}
+                  <span className="text-xs font-normal text-muted-foreground">
+                    {me?.college ? `· ${me.college}` : ""}
+                  </span>
+                </p>
+                {me?.id && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(me.id);
+                      notify(`Copied your User ID: ${me.id}`);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-border bg-background/80 px-2 py-0.5 text-[11px] font-mono text-muted-foreground hover:text-foreground"
+                    title="Click to copy your User ID so friends can find you"
+                  >
+                    ID: {me.id}
+                    <Copy className="size-3" />
+                  </button>
+                )}
+              </div>
               <p className="text-xs text-muted-foreground">
                 Skills: {Object.keys(me?.skills || {}).slice(0, 5).join(", ") || "none"}
               </p>
@@ -1305,7 +1355,80 @@ export function ConnectWorkspace({ initialTab = "events" }: { initialTab?: Conne
           const primaryConvs = conversations.filter((c) => !c.is_incoming_request && c.status !== "declined");
           const visibleConvs = chatFilter === "requests" ? incomingReqs : primaryConvs;
           return (
-          <section className="grid gap-4 md:grid-cols-3">
+          <section className="space-y-4">
+            {/* Search by User ID / Name and send a Message Request */}
+            <div className="rounded-2xl border border-border bg-card/80 p-4 space-y-3">
+              <div className="flex flex-col md:flex-row gap-2">
+                <div className="relative flex-1">
+                  <Search className="size-4 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    value={userSearchQ}
+                    onChange={(e) => setUserSearchQ(e.target.value)}
+                    placeholder="Search user by User ID (e.g. u-alice), name, college, or skill..."
+                    className="w-full rounded-lg border border-border bg-background pl-9 pr-3 py-2 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                  />
+                </div>
+                <input
+                  value={dmIntro}
+                  onChange={(e) => setDmIntro(e.target.value)}
+                  placeholder="Optional intro message..."
+                  className="md:w-72 rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                />
+              </div>
+              {userSearchResults.length === 0 ? (
+                <p className="text-xs text-muted-foreground">No matching users found.</p>
+              ) : (
+                <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                  {userSearchResults.slice(0, 6).map((u) => (
+                    <div
+                      key={u.user_id}
+                      className="rounded-xl border border-border bg-background/60 p-3 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-foreground truncate">{u.username}</p>
+                        <p className="text-[11px] font-mono text-muted-foreground truncate">
+                          {u.user_id} {u.college ? `· ${u.college}` : ""}
+                        </p>
+                        {u.skills.length > 0 && (
+                          <p className="text-[11px] text-muted-foreground truncate">
+                            {u.skills.slice(0, 3).join(", ")}
+                          </p>
+                        )}
+                      </div>
+                      {u.dm_id && u.dm_status === "active" ? (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            setActiveConvId(u.dm_id!);
+                            setChatFilter("primary");
+                          }}
+                        >
+                          Chat
+                        </Button>
+                      ) : u.dm_id && u.dm_status === "pending" ? (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setActiveConvId(u.dm_id!)}
+                        >
+                          Pending
+                        </Button>
+                      ) : (
+                        <Button
+                          size="sm"
+                          onClick={() => handleSendDmRequest(u.user_id, u.username, dmIntro)}
+                        >
+                          Send Req
+                        </Button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+          <div className="grid gap-4 md:grid-cols-3">
             {/* Sidebar: Instagram/WhatsApp-style Primary Chats vs Message Requests */}
             <div className="rounded-2xl border border-border bg-card/80 p-3 space-y-2.5 max-h-[540px] overflow-y-auto">
               <div className="grid grid-cols-2 gap-1 rounded-xl bg-background/70 p-1 border border-border">
@@ -1468,6 +1591,7 @@ export function ConnectWorkspace({ initialTab = "events" }: { initialTab?: Conne
                 </div>
               )}
             </div>
+          </div>
           </section>
           );
         })()}

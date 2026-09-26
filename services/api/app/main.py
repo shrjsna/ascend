@@ -503,12 +503,20 @@ async def accept_join_request(request_id: str, user_id: str = Depends(current_us
 
 # ------------------------------------------------------------------ Messaging & Realtime
 
+@app.get("/api/users/search")
+def search_users(q: str = Query("", max_length=100), user_id: str = Depends(current_user)):
+    """Search non-blocked users by user ID, username, college, or skills to send a message request."""
+    return {"users": store.search_users(user_id, q)}
+
+
 @app.post("/api/dm/requests", status_code=201)
 def create_dm_request(body: DmRequestCreate, user_id: str = Depends(current_user)):
     try:
         conv = store.request_dm(user_id, body.target_user_id, body.intro)
         store.deliver_outbox()
         return {"conversation_id": conv.id, "status": conv.status}
+    except KeyError as exc:
+        raise HTTPException(404, detail=str(exc.args[0])) from exc
     except PermissionError as exc:
         raise HTTPException(403, detail=str(exc.args[0])) from exc
     except ValueError as exc:
