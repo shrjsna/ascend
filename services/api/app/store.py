@@ -48,7 +48,7 @@ from ascend_match import (  # noqa: E402
     learn_team_weights,
 )
 
-from .local_db import LocalPersistence, verify_password
+from .local_db import LocalPersistence, normalize_handle, verify_password
 
 
 @dataclass
@@ -112,7 +112,7 @@ class OutboxItem:
 class AscendStore:
     """In-memory reference backend enforcing every DB + privacy + concurrency invariant."""
 
-    def __init__(self):
+    def __init__(self, db_path: Path | str | None = None):
         self.graph = SkillGraph()
         self.extractor = SkillExtractor(self.graph)
         self.social = SocialGraph()
@@ -125,6 +125,8 @@ class AscendStore:
         # Domain tables
         self.profiles: dict[str, UserProfile] = {}
         self.usernames: dict[str, str] = {}
+        self.handles: dict[str, str] = {}         # user_id -> unique lowercase @handle
+        self.demo_users: set[str] = set()
         self.consents: dict[str, list[dict[str, Any]]] = {}
         self.location_opt_in: dict[str, bool] = {}
         self.coarse_location: dict[str, tuple[float, float] | None] = {}
@@ -146,10 +148,10 @@ class AscendStore:
 
         # Realtime room subscribers (used by built-in WS endpoint; mirrors Rust gateway)
         self.ws_rooms: dict[str, set[asyncio.Queue]] = {}
-        self.local_db = LocalPersistence()
+        self.local_db = LocalPersistence(db_path) if db_path is not None else LocalPersistence()
 
         self._seed()
-        self._load_persisted_users()
+        self._load_persisted_state()
 
     # ------------------------------------------------------------------ helpers
     def _lock_for_team(self, team_id: str) -> asyncio.Lock:
@@ -175,15 +177,14 @@ class AscendStore:
                 if item.topic in fail_topics:
                     item.last_error = f"Simulated downstream failure on {item.topic}"
                     continue
-                # Deliver in-app notification
+                # Deliver in-app notification & persist to SQLite
                 target = item.payload.get("to") or item.payload.get("user_id")
                 if target:
-                    self.notifications.setdefault(target, []).append({
-                        "id": str(uuid.uuid4()),
-                        "type": item.topic,
-                        "payload": item.payload,
-                        "created_at": datetime.now(timezone.utc).isoformat(),
-                    })
+                    nid = str(uuid.uuid4())
+                    ts = datetime.now(timezone.utc).isoformat()
+                    notif = {"id": nid, "type": item.topic, "payload": item.payload, "created_at": ts}
+                    self.notifications.setdefault(target, []).append(notif)
+                    self.local_db.save_notification(nid, target, item.topic, item.payload, ts)
                 item.status = "delivered"
                 delivered += 1
                 break
@@ -260,12 +261,24 @@ class AscendStore:
             })
             return {"team_id": team.id, "member_count": len(team.member_ids), "capacity": team.spec.capacity}
 
+    def resolve_user_id(self, identifier: str) -> str | None:
+        """Resolve a user by exact user_id OR @handle username."""
+        if identifier in self.profiles:
+            return identifier
+        h = identifier.strip().lstrip("@").lower()
+        for uid, handle in self.handles.items():
+            if handle == h:
+                return uid
+        return None
+
     # ------------------------------------------------------------------ messaging & safety
     def request_dm(self, sender_id: str, target_id: str, intro: str) -> ConversationRecord:
+        resolved = self.resolve_user_id(target_id)
+        if not resolved:
+            raise KeyError("USER_NOT_FOUND")
+        target_id = resolved
         if sender_id == target_id:
             raise ValueError("INVALID_TARGET")
-        if target_id not in self.profiles:
-            raise KeyError("USER_NOT_FOUND")
         if self.social.is_blocked(sender_id, target_id):
             raise PermissionError("FORBIDDEN")
 
@@ -279,24 +292,32 @@ class AscendStore:
         conv = ConversationRecord(id=cid, kind="dm", members={sender_id, target_id},
                                   status="pending", created_by=sender_id)
         self.conversations[cid] = conv
-        self._insert_message(cid, sender_id, intro, str(uuid.uuid4()))
+        self.local_db.save_conversation(cid, "dm", "pending", sender_id, conv.members)
+        self._insert_message(cid, sender_id, intro, str(uuid.uuid4()), persist=True)
         self.enqueue_outbox("dm.requested", {
             "conversation_id": cid, "from": sender_id,
-            "from_name": self.usernames.get(sender_id, sender_id), "to": target_id,
+            "from_name": self.usernames.get(sender_id, sender_id),
+            "from_handle": self.handles.get(sender_id, sender_id), "to": target_id,
         })
         return conv
 
-    def search_users(self, viewer_id: str, query: str, limit: int = 15) -> list[dict[str, Any]]:
-        q = query.strip().lower()
+    def search_users(
+        self, viewer_id: str, query: str, limit: int = 20, real_only: bool = False
+    ) -> list[dict[str, Any]]:
+        q = query.strip().lstrip("@").lower()
         results: list[dict[str, Any]] = []
         for uid, prof in self.profiles.items():
             if uid == viewer_id or self.social.is_blocked(viewer_id, uid):
                 continue
+            is_demo = uid in self.demo_users
+            if real_only and is_demo:
+                continue
             uname = self.usernames.get(uid, uid)
+            handle = self.handles.get(uid, uid)
             college = prof.person.college or ""
             skills = list(prof.person.skills.keys())
             if q:
-                haystack = f"{uid} {uname} {college} {' '.join(skills)}".lower()
+                haystack = f"{uid} {handle} {uname} {college} {' '.join(skills)}".lower()
                 if q not in haystack:
                     continue
             # Check if a 1-on-1 DM already exists
@@ -306,17 +327,20 @@ class AscendStore:
                 if c.kind == "dm" and c.members == pair and c.status != "declined":
                     dm_id, dm_status = c.id, c.status
                     break
-            exact = uid.lower() == q or uname.lower() == q
+            exact = handle == q or uid.lower() == q or uname.lower() == q
             results.append({
                 "user_id": uid,
+                "handle": handle,
                 "username": uname,
                 "college": college,
                 "skills": skills,
+                "is_demo": is_demo,
                 "dm_id": dm_id,
                 "dm_status": dm_status,
                 "_exact": exact,
             })
-        results.sort(key=lambda r: (not r["_exact"], r["username"].lower()))
+        # Rank exact matches first, then real registered users before demo users
+        results.sort(key=lambda r: (not r["_exact"], r["is_demo"], r["handle"]))
         for r in results:
             r.pop("_exact", None)
         return results[:limit]
@@ -328,6 +352,7 @@ class AscendStore:
         if actor_id not in conv.members or conv.created_by == actor_id:
             raise PermissionError("FORBIDDEN")
         conv.status = "active" if accept else "declined"
+        self.local_db.save_conversation(conv.id, conv.kind, conv.status, conv.created_by, conv.members)
         if accept:
             self.social.add(actor_id, conv.created_by, "dm_accepted")
             self.enqueue_outbox("dm.accepted", {"conversation_id": conv_id, "by": actor_id, "to": conv.created_by})
@@ -341,8 +366,12 @@ class AscendStore:
             raise PermissionError("CONVERSATION_NOT_ACTIVE")
         if any(self.social.is_blocked(sender_id, m) for m in conv.members if m != sender_id):
             raise PermissionError("BLOCKED")
-        msg = self._insert_message(conv_id, sender_id, body, client_id)
-        payload_msg = {**msg.__dict__, "sender_name": self.usernames.get(sender_id, sender_id)}
+        msg = self._insert_message(conv_id, sender_id, body, client_id, persist=True)
+        payload_msg = {
+            **msg.__dict__,
+            "sender_name": self.usernames.get(sender_id, sender_id),
+            "sender_handle": self.handles.get(sender_id, sender_id),
+        }
         envelope = {"v": 1, "type": "message", "conversation_id": conv_id, "message": payload_msg}
         # Fan out to local WebSocket listeners and (when configured) Redis pub/sub -> Rust gateway
         for q in list(self.ws_rooms.get(conv_id, ())):
@@ -354,21 +383,30 @@ class AscendStore:
         await publish_conv_event(conv_id, envelope)
         return msg
 
-    def _insert_message(self, conv_id: str, sender_id: str, body: str, client_id: str) -> MessageRecord:
+    def _insert_message(
+        self, conv_id: str, sender_id: str, body: str, client_id: str, persist: bool = False
+    ) -> MessageRecord:
         existing = self._client_id_map.get((sender_id, client_id))
         if existing:
             return existing
-        self._msg_seq += 1
-        msg = MessageRecord(
-            id=self._msg_seq, conversation_id=conv_id, sender_id=sender_id,
-            body=body, client_id=client_id, created_at=datetime.now(timezone.utc).isoformat(),
-        )
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if persist:
+            row = self.local_db.insert_message(conv_id, sender_id, body, client_id, now_iso)
+            self._msg_seq = max(self._msg_seq, row["id"])
+            msg = MessageRecord(**row)
+        else:
+            self._msg_seq += 1
+            msg = MessageRecord(
+                id=self._msg_seq, conversation_id=conv_id, sender_id=sender_id,
+                body=body, client_id=client_id, created_at=now_iso,
+            )
         self.messages.setdefault(conv_id, []).append(msg)
         self._client_id_map[(sender_id, client_id)] = msg
         return msg
 
     def block_user(self, blocker_id: str, target_id: str):
         self.social.block(blocker_id, target_id)
+        self.local_db.save_block(blocker_id, target_id)
         for req in self.join_requests.values():
             if req.status != "pending":
                 continue
@@ -397,6 +435,8 @@ class AscendStore:
         ]
         for uid, name, college, skills, target, goals, lvl in seed_users:
             self.usernames[uid] = name
+            self.handles[uid] = uid.removeprefix("u-")
+            self.demo_users.add(uid)
             self.profiles[uid] = UserProfile(
                 person=Person(uid, skills, goals=goals, level=lvl, college=college,
                               commitment_hours=15, availability=frozenset(range(138, 152))),
@@ -480,26 +520,31 @@ class AscendStore:
         self._insert_message(f"team-{team_id}", "u-rohan",
                              "Hey! Backend & Docker are ready. Let's pick an ML + Design teammate.", str(uuid.uuid4()))
 
-    def _load_persisted_users(self):
-        # Ensure seeded demo users exist in SQLite so people can log in with email/password too
-        demo_emails = {
-            "u-demo": "aarav@ascend.local",
-            "u-alice": "alice@ascend.local",
-            "u-rohan": "rohan@ascend.local",
-            "u-meera": "meera@ascend.local",
+    def _load_persisted_state(self):
+        # Ensure seeded demo accounts exist in SQLite (marked is_demo=True)
+        demo_accounts = {
+            "u-demo": ("aarav@ascend.local", "aarav"),
+            "u-alice": ("alice@ascend.local", "alice"),
+            "u-rohan": ("rohan@ascend.local", "rohan"),
+            "u-meera": ("meera@ascend.local", "meera"),
         }
         now = datetime.now(timezone.utc).isoformat()
-        for uid, email in demo_emails.items():
-            if not self.local_db.get_user_by_email(email) and uid in self.profiles:
+        for uid, (email, handle) in demo_accounts.items():
+            if not self.local_db.get_user_by_email_or_handle(email) and uid in self.profiles:
                 p = self.profiles[uid]
                 self.local_db.create_user(
-                    uid, email, self.usernames[uid], "demo1234", p.person.college or "",
-                    p.person.skills, p.target_skills, p.person.goals, p.person.level, now,
+                    uid, email, handle, self.usernames[uid], "demo1234", p.person.college or "",
+                    p.person.skills, p.target_skills, p.person.goals, p.person.level, now, is_demo=True,
                 )
-        # Load any previously registered real users from SQLite
+        # Load all persisted real users
         for u in self.local_db.list_users():
             uid = u["id"]
             self.usernames[uid] = u["username"]
+            self.handles[uid] = u["handle"]
+            if u["is_demo"]:
+                self.demo_users.add(uid)
+            else:
+                self.demo_users.discard(uid)
             if uid not in self.profiles:
                 self.profiles[uid] = UserProfile(
                     person=Person(uid, u["skills"], goals=u["goals"], level=u["level"],
@@ -509,15 +554,55 @@ class AscendStore:
                 )
                 self.location_opt_in[uid] = True
 
+        # Reload persisted conversations, messages, blocks & notifications
+        for c in self.local_db.load_conversations():
+            self.conversations[c["id"]] = ConversationRecord(
+                id=c["id"], kind=c["kind"], members=c["members"],
+                status=c["status"], created_by=c["created_by"],
+                event_id=c["event_id"], team_id=c["team_id"],
+            )
+        for m in self.local_db.load_messages():
+            msg = MessageRecord(**m)
+            self._msg_seq = max(self._msg_seq, msg.id)
+            self.messages.setdefault(msg.conversation_id, []).append(msg)
+            self._client_id_map[(msg.sender_id, msg.client_id)] = msg
+        for blocker, blocked in self.local_db.load_blocks():
+            self.social.block(blocker, blocked)
+        for n in self.local_db.load_notifications():
+            self.notifications.setdefault(n["user_id"], []).append({
+                "id": n["id"], "type": n["type"], "payload": n["payload"], "created_at": n["created_at"],
+            })
+
+    def _auto_handle(self, raw: str | None, username: str, email: str) -> str:
+        if raw:
+            h = normalize_handle(raw)
+            if self.local_db.get_user_by_handle(h):
+                raise ValueError("USERNAME_ALREADY_TAKEN")
+            return h
+        base = "".join(c for c in (username or email.split("@")[0]).lower() if c.isalnum() or c in "_.-")
+        if len(base) < 3:
+            base = f"user_{uuid.uuid4().hex[:5]}"
+        base = base[:24]
+        cand = base
+        while self.local_db.get_user_by_handle(cand):
+            cand = f"{base[:18]}_{uuid.uuid4().hex[:4]}"
+        return cand
+
     def register_user(self, email: str, password: str, username: str, college: str,
                       skills: dict[str, float], target_skills: dict[str, float],
-                      goals: dict[str, float], level: int) -> dict[str, Any]:
-        if self.local_db.get_user_by_email(email):
+                      goals: dict[str, float], level: int, handle: str | None = None) -> dict[str, Any]:
+        if self.local_db.get_user_by_email_or_handle(email):
             raise ValueError("EMAIL_ALREADY_REGISTERED")
+        chosen_handle = self._auto_handle(handle, username, email)
         uid = f"u-{uuid.uuid4().hex[:10]}"
         now = datetime.now(timezone.utc).isoformat()
-        self.local_db.create_user(uid, email, username, password, college, skills, target_skills, goals, level, now)
+        self.local_db.create_user(
+            uid, email, chosen_handle, username, password, college,
+            skills, target_skills, goals, level, now, is_demo=False,
+        )
         self.usernames[uid] = username.strip()
+        self.handles[uid] = chosen_handle
+        self.demo_users.discard(uid)
         self.profiles[uid] = UserProfile(
             person=Person(uid, skills, goals=goals, level=level, college=college,
                           commitment_hours=15, availability=frozenset(range(138, 152))),
@@ -527,12 +612,12 @@ class AscendStore:
         return self.user_summary(uid, email.lower().strip())
 
     def authenticate_user(self, email: str, password: str) -> dict[str, Any]:
-        row = self.local_db.get_user_by_email(email)
+        row = self.local_db.get_user_by_email_or_handle(email)
         if not row or not verify_password(password, row["password_hash"]):
             raise PermissionError("INVALID_CREDENTIALS")
         uid = row["id"]
         if uid not in self.profiles:
-            self._load_persisted_users()
+            self._load_persisted_state()
         return self.user_summary(uid, row["email"])
 
     def update_user_profile(self, uid: str, username: str, college: str,
@@ -560,8 +645,10 @@ class AscendStore:
         prof = self.profiles[uid]
         return {
             "id": uid,
+            "handle": self.handles.get(uid, uid),
             "email": email,
             "username": self.usernames.get(uid, uid),
+            "is_demo": uid in self.demo_users,
             "college": prof.person.college or "",
             "skills": prof.person.skills,
             "target_skills": prof.target_skills,

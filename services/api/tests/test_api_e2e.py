@@ -235,3 +235,32 @@ def test_two_real_users_register_form_team_and_chat():
     assert any(c["id"] == dm_cid and c["is_incoming_request"] for c in convs_b)
     assert client.post(f"/api/dm/{dm_cid}/respond", json={"accept": True}, headers=h_b).json()["status"] == "active"
     assert client.post("/api/messages", json={"conversation_id": dm_cid, "body": "Hi Shree!", "client_id": str(uuid.uuid4())}, headers=h_b).status_code == 201
+
+
+def test_real_username_search_and_sqlite_restart_persistence(tmp_path):
+    """Prove real users, @handles, DM requests and chat history survive a full server restart."""
+    from app.store import AscendStore
+
+    db_file = tmp_path / "real_users.db"
+    s1 = AscendStore(db_path=db_file)
+    u1 = s1.register_user("u1@real.io", "pass1234", "Shree Real", "RVCE", {"react": 0.9}, {}, {"win": 1.0}, 2, handle="shree_real")
+    u2 = s1.register_user("u2@real.io", "pass1234", "Ananya Real", "IIITB", {"python": 0.9}, {}, {"win": 1.0}, 2, handle="ananya_real")
+
+    # real_only=True excludes all demo/simulated accounts
+    hits = s1.search_users(u1["id"], "ananya", real_only=True)
+    assert len(hits) == 1 and hits[0]["handle"] == "ananya_real" and hits[0]["is_demo"] is False
+    assert all(not h["is_demo"] for h in s1.search_users(u1["id"], "", real_only=True))
+
+    # Send DM request using @handle, accept, and exchange messages
+    conv = s1.request_dm(u1["id"], "@ananya_real", "Hey Ananya!")
+    assert conv.status == "pending"
+    s1.respond_dm(conv.id, u2["id"], True)
+    asyncio.run(s1.send_message(conv.id, u2["id"], "Hey Shree, real chat works!", str(uuid.uuid4())))
+
+    # Simulate full server restart with a brand-new AscendStore reading the same SQLite DB
+    s2 = AscendStore(db_path=db_file)
+    assert s2.authenticate_user("@shree_real", "pass1234")["id"] == u1["id"]
+    assert s2.authenticate_user("@ananya_real", "pass1234")["id"] == u2["id"]
+    assert conv.id in s2.conversations and s2.conversations[conv.id].status == "active"
+    bodies = [m.body for m in s2.messages[conv.id]]
+    assert bodies == ["Hey Ananya!", "Hey Shree, real chat works!"]

@@ -127,6 +127,7 @@ def register(body: RegisterRequest):
         user = store.register_user(
             body.email, body.password, body.username, body.college,
             body.skills, body.target_skills, body.goals, body.level,
+            handle=body.handle,
         )
     except ValueError as exc:
         raise HTTPException(409, detail=str(exc)) from exc
@@ -504,9 +505,13 @@ async def accept_join_request(request_id: str, user_id: str = Depends(current_us
 # ------------------------------------------------------------------ Messaging & Realtime
 
 @app.get("/api/users/search")
-def search_users(q: str = Query("", max_length=100), user_id: str = Depends(current_user)):
-    """Search non-blocked users by user ID, username, college, or skills to send a message request."""
-    return {"users": store.search_users(user_id, q)}
+def search_users(
+    q: str = Query("", max_length=100),
+    real_only: bool = Query(False),
+    user_id: str = Depends(current_user),
+):
+    """Search non-blocked users by @username handle, name, user ID, college, or skills."""
+    return {"users": store.search_users(user_id, q, real_only=real_only)}
 
 
 @app.post("/api/dm/requests", status_code=201)

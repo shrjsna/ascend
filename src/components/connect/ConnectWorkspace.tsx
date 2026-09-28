@@ -27,8 +27,10 @@ export type ConnectTab = "events" | "teams" | "chat" | "jd" | "privacy";
 
 type UserAccount = {
   id: string;
+  handle: string;
   email: string;
   username: string;
+  is_demo?: boolean;
   college: string;
   skills: Record<string, number>;
   target_skills: Record<string, number>;
@@ -98,9 +100,11 @@ type Suggestion = {
 
 type UserSearchHit = {
   user_id: string;
+  handle: string;
   username: string;
   college: string;
   skills: string[];
+  is_demo?: boolean;
   dm_id: string | null;
   dm_status: string | null;
 };
@@ -196,12 +200,14 @@ export function ConnectWorkspace({ initialTab = "events" }: { initialTab?: Conne
   const [me, setMe] = useState<UserAccount | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authMode, setAuthMode] = useState<"login" | "register">("register");
+  const [authHandle, setAuthHandle] = useState("");
   const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
   const [authUsername, setAuthUsername] = useState("");
   const [authCollege, setAuthCollege] = useState("");
   const [authSkills, setAuthSkills] = useState<string[]>(["python", "react"]);
   const [authError, setAuthError] = useState("");
+  const [realUsersOnly, setRealUsersOnly] = useState(true);
 
   // Navigation & Notifications
   const [tab, setTab] = useState<ConnectTab>(initialTab);
@@ -272,10 +278,11 @@ export function ConnectWorkspace({ initialTab = "events" }: { initialTab?: Conne
     [token]
   );
 
-  // Load saved JWT token on mount
+  // Load saved JWT token on mount; if not signed in yet, open real account sign-in/sign-up
   useEffect(() => {
     const saved = typeof window !== "undefined" ? localStorage.getItem(STORAGE_TOKEN) : null;
     if (saved) setToken(saved);
+    else setAuthModalOpen(true);
   }, []);
 
   // Fetch current user + notifications whenever token changes
@@ -316,6 +323,7 @@ export function ConnectWorkspace({ initialTab = "events" }: { initialTab?: Conne
         ? {
             email: authEmail,
             password: authPassword,
+            handle: authHandle.trim() || undefined,
             username: authUsername,
             college: authCollege,
             skills: Object.fromEntries(authSkills.map((s) => [s, 0.85])),
@@ -578,22 +586,25 @@ export function ConnectWorkspace({ initialTab = "events" }: { initialTab?: Conne
     }
   };
 
-  // Search users by ID / name / skill
+  // Search users by @username handle / name / ID / skill
   const searchUsers = useCallback(
     async (q: string) => {
       try {
-        const r = await fetch(`${api}/users/search?q=${encodeURIComponent(q)}`, { headers: authHeaders(false) });
+        const r = await fetch(
+          `${api}/users/search?q=${encodeURIComponent(q)}&real_only=${realUsersOnly}`,
+          { headers: authHeaders(false) }
+        );
         if (r.ok) setUserSearchResults((await r.json()).users || []);
       } catch {
         // ignore transient errors
       }
     },
-    [api, authHeaders]
+    [api, authHeaders, realUsersOnly]
   );
 
   useEffect(() => {
     if (tab === "chat") searchUsers(userSearchQ);
-  }, [tab, userSearchQ, searchUsers]);
+  }, [tab, userSearchQ, realUsersOnly, searchUsers]);
 
   // DM requests & Safety
   const handleSendDmRequest = async (targetUserId: string, username: string, customIntro?: string) => {
@@ -825,17 +836,17 @@ export function ConnectWorkspace({ initialTab = "events" }: { initialTab?: Conne
                     {me?.college ? `· ${me.college}` : ""}
                   </span>
                 </p>
-                {me?.id && (
+                {me?.handle && (
                   <button
                     type="button"
                     onClick={() => {
-                      navigator.clipboard?.writeText(me.id);
-                      notify(`Copied your User ID: ${me.id}`);
+                      navigator.clipboard?.writeText(`@${me.handle}`);
+                      notify(`Copied your username: @${me.handle}`);
                     }}
-                    className="inline-flex items-center gap-1 rounded-md border border-border bg-background/80 px-2 py-0.5 text-[11px] font-mono text-muted-foreground hover:text-foreground"
-                    title="Click to copy your User ID so friends can find you"
+                    className="inline-flex items-center gap-1 rounded-md border border-primary/30 bg-primary/10 px-2 py-0.5 text-xs font-mono text-primary hover:bg-primary/20"
+                    title="Share this @username with friends so they can find you"
                   >
-                    ID: {me.id}
+                    @{me.handle}
                     <Copy className="size-3" />
                   </button>
                 )}
@@ -905,25 +916,32 @@ export function ConnectWorkspace({ initialTab = "events" }: { initialTab?: Conne
                 <>
                   <input
                     required
+                    value={authHandle}
+                    onChange={(e) => setAuthHandle(e.target.value)}
+                    placeholder="Unique @username (e.g. shree)"
+                    className="rounded-lg border border-border bg-background px-3 py-2 text-sm font-mono"
+                  />
+                  <input
+                    required
                     value={authUsername}
                     onChange={(e) => setAuthUsername(e.target.value)}
-                    placeholder="Your full name (e.g. Shree)"
+                    placeholder="Display name (e.g. Shreesha)"
                     className="rounded-lg border border-border bg-background px-3 py-2 text-sm"
                   />
                   <input
                     value={authCollege}
                     onChange={(e) => setAuthCollege(e.target.value)}
                     placeholder="College / Org (e.g. RVCE)"
-                    className="rounded-lg border border-border bg-background px-3 py-2 text-sm"
+                    className="md:col-span-2 rounded-lg border border-border bg-background px-3 py-2 text-sm"
                   />
                 </>
               )}
               <input
                 required
-                type="email"
+                type={authMode === "register" ? "email" : "text"}
                 value={authEmail}
                 onChange={(e) => setAuthEmail(e.target.value)}
-                placeholder="Email"
+                placeholder={authMode === "register" ? "Email" : "Email or @username"}
                 className="rounded-lg border border-border bg-background px-3 py-2 text-sm"
               />
               <input
@@ -1356,7 +1374,7 @@ export function ConnectWorkspace({ initialTab = "events" }: { initialTab?: Conne
           const visibleConvs = chatFilter === "requests" ? incomingReqs : primaryConvs;
           return (
           <section className="space-y-4">
-            {/* Search by User ID / Name and send a Message Request */}
+            {/* Search by @username / Name and send a Message Request */}
             <div className="rounded-2xl border border-border bg-card/80 p-4 space-y-3">
               <div className="flex flex-col md:flex-row gap-2">
                 <div className="relative flex-1">
@@ -1364,7 +1382,7 @@ export function ConnectWorkspace({ initialTab = "events" }: { initialTab?: Conne
                   <input
                     value={userSearchQ}
                     onChange={(e) => setUserSearchQ(e.target.value)}
-                    placeholder="Search user by User ID (e.g. u-alice), name, college, or skill..."
+                    placeholder="Search real users by @username (e.g. @ananya), name, or skill..."
                     className="w-full rounded-lg border border-border bg-background pl-9 pr-3 py-2 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
                   />
                 </div>
@@ -1372,11 +1390,23 @@ export function ConnectWorkspace({ initialTab = "events" }: { initialTab?: Conne
                   value={dmIntro}
                   onChange={(e) => setDmIntro(e.target.value)}
                   placeholder="Optional intro message..."
-                  className="md:w-72 rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                  className="md:w-64 rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
                 />
+                <label className="flex items-center gap-1.5 text-xs text-muted-foreground whitespace-nowrap px-1">
+                  <input
+                    type="checkbox"
+                    checked={realUsersOnly}
+                    onChange={(e) => setRealUsersOnly(e.target.checked)}
+                  />
+                  Real users only
+                </label>
               </div>
               {userSearchResults.length === 0 ? (
-                <p className="text-xs text-muted-foreground">No matching users found.</p>
+                <p className="text-xs text-muted-foreground">
+                  {realUsersOnly
+                    ? "No other registered real users found yet — share your app link so a friend can create their @username!"
+                    : "No matching users found."}
+                </p>
               ) : (
                 <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
                   {userSearchResults.slice(0, 6).map((u) => (
@@ -1386,8 +1416,8 @@ export function ConnectWorkspace({ initialTab = "events" }: { initialTab?: Conne
                     >
                       <div className="min-w-0">
                         <p className="text-sm font-medium text-foreground truncate">{u.username}</p>
-                        <p className="text-[11px] font-mono text-muted-foreground truncate">
-                          {u.user_id} {u.college ? `· ${u.college}` : ""}
+                        <p className="text-[11px] font-mono text-primary truncate">
+                          @{u.handle} <span className="text-muted-foreground font-sans">{u.college ? `· ${u.college}` : ""}</span>
                         </p>
                         {u.skills.length > 0 && (
                           <p className="text-[11px] text-muted-foreground truncate">

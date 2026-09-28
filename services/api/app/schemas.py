@@ -12,6 +12,7 @@ class RegisterRequest(BaseModel):
     email: str = Field(min_length=3, max_length=120)
     password: str = Field(min_length=4, max_length=128)
     username: str = Field(min_length=2, max_length=60)
+    handle: str | None = Field(default=None, min_length=3, max_length=32)
     college: str = ""
     skills: dict[str, float] = Field(default_factory=lambda: {"python": 0.7})
     target_skills: dict[str, float] = Field(default_factory=dict)
