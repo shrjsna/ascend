@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
+import tempfile
 import uuid
 from pathlib import Path
+
+# Isolate API tests on a fresh temporary SQLite DB so repeated runs are deterministic
+os.environ["ASCEND_LOCAL_DB"] = str(Path(tempfile.mkdtemp(prefix="ascend_test_")) / "test.db")
 
 import pytest
 from fastapi.testclient import TestClient
