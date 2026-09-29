@@ -505,17 +505,25 @@ async def accept_join_request(request_id: str, user_id: str = Depends(current_us
 # ------------------------------------------------------------------ Messaging & Realtime
 
 @app.get("/api/users/search")
-def search_users(
+async def search_users(
     q: str = Query("", max_length=100),
     real_only: bool = Query(False),
     user_id: str = Depends(current_user),
 ):
     """Search non-blocked users by @username handle, name, user ID, college, or skills."""
+    if db.pool is not None:
+        return {"users": await pg_repo.pg_search_users({"sub": user_id, "role": "authenticated"}, q)}
     return {"users": store.search_users(user_id, q, real_only=real_only)}
 
 
 @app.post("/api/dm/requests", status_code=201)
-def create_dm_request(body: DmRequestCreate, user_id: str = Depends(current_user)):
+async def create_dm_request(body: DmRequestCreate, user_id: str = Depends(current_user)):
+    if db.pool is not None:
+        try:
+            cid = await pg_repo.pg_request_dm({"sub": user_id, "role": "authenticated"}, body.target_user_id, body.intro)
+            return {"conversation_id": cid, "status": "pending"}
+        except Exception as exc:
+            raise HTTPException(403, detail=str(exc)) from exc
     try:
         conv = store.request_dm(user_id, body.target_user_id, body.intro)
         store.deliver_outbox()
@@ -529,7 +537,13 @@ def create_dm_request(body: DmRequestCreate, user_id: str = Depends(current_user
 
 
 @app.post("/api/dm/{conversation_id}/respond")
-def respond_dm_request(conversation_id: str, body: DmRespondRequest, user_id: str = Depends(current_user)):
+async def respond_dm_request(conversation_id: str, body: DmRespondRequest, user_id: str = Depends(current_user)):
+    if db.pool is not None:
+        try:
+            await pg_repo.pg_respond_dm({"sub": user_id, "role": "authenticated"}, conversation_id, body.accept)
+            return {"conversation_id": conversation_id, "status": "active" if body.accept else "declined"}
+        except Exception as exc:
+            raise HTTPException(403, detail=str(exc)) from exc
     try:
         conv = store.respond_dm(conversation_id, user_id, body.accept)
         store.deliver_outbox()
@@ -541,7 +555,9 @@ def respond_dm_request(conversation_id: str, body: DmRespondRequest, user_id: st
 
 
 @app.get("/api/conversations")
-def list_conversations(user_id: str = Depends(current_user)):
+async def list_conversations(user_id: str = Depends(current_user)):
+    if db.pool is not None:
+        return {"conversations": await pg_repo.pg_list_conversations({"sub": user_id, "role": "authenticated"}, user_id)}
     items = []
     for c in store.conversations.values():
         if user_id not in c.members:
@@ -571,7 +587,10 @@ def list_conversations(user_id: str = Depends(current_user)):
 
 
 @app.get("/api/messages")
-def get_messages(conversation_id: str, after: int = Query(0, ge=0), user_id: str = Depends(current_user)):
+async def get_messages(conversation_id: str, after: int = Query(0, ge=0), user_id: str = Depends(current_user)):
+    if db.pool is not None:
+        msgs = await pg_repo.pg_get_messages({"sub": user_id, "role": "authenticated"}, conversation_id, after)
+        return {"conversation_id": conversation_id, "status": "active", "messages": msgs}
     conv = store.conversations.get(conversation_id)
     if not conv or user_id not in conv.members:
         raise HTTPException(403, detail="FORBIDDEN")

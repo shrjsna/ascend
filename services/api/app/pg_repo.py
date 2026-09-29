@@ -101,3 +101,63 @@ async def pg_export_data(claims: dict[str, Any]) -> dict[str, Any]:
     async with as_user(claims) as con:
         raw = await con.fetchval("select public.export_my_data()")
         return json.loads(raw) if isinstance(raw, str) else dict(raw or {})
+
+
+async def pg_search_users(claims: dict[str, Any], query: str, limit: int = 20) -> list[dict[str, Any]]:
+    async with as_user(claims) as con:
+        rows = await con.fetch("select * from public.search_users($1, $2)", query, limit)
+        return [
+            {
+                "user_id": str(r["user_id"]),
+                "handle": r["handle"],
+                "username": r["username"],
+                "college": r["college"] or "",
+                "skills": list(r["skills"] or []),
+                "is_demo": False,
+                "dm_id": str(r["dm_id"]) if r["dm_id"] else None,
+                "dm_status": r["dm_status"],
+            }
+            for r in rows
+        ]
+
+
+async def pg_list_conversations(claims: dict[str, Any], user_id: str) -> list[dict[str, Any]]:
+    async with as_user(claims) as con:
+        rows = await con.fetch(
+            """
+            select c.id::text, c.kind, c.status, coalesce(c.created_by::text, '') as created_by,
+                   c.event_id::text, c.team_id::text,
+                   (select m.body from public.messages m where m.conversation_id = c.id order by m.id desc limit 1) as last_message
+              from public.conversations c
+              join public.conversation_members cm on cm.conversation_id = c.id
+             where cm.user_id = $1::uuid
+             order by c.created_at desc
+            """,
+            user_id,
+        )
+        return [
+            {
+                "id": r["id"], "kind": r["kind"], "status": r["status"],
+                "title": r["kind"].upper() + " · " + r["id"][:8],
+                "created_by": r["created_by"],
+                "is_incoming_request": r["kind"] == "dm" and r["status"] == "pending" and r["created_by"] != user_id,
+                "members": [], "event_id": r["event_id"], "team_id": r["team_id"],
+                "last_message": r["last_message"] or "",
+            }
+            for r in rows
+        ]
+
+
+async def pg_get_messages(claims: dict[str, Any], conv_id: str, after: int = 0) -> list[dict[str, Any]]:
+    async with as_user(claims) as con:
+        rows = await con.fetch(
+            """
+            select m.id, m.conversation_id::text, m.sender_id::text, m.body, m.client_id::text, m.created_at
+              from public.messages m
+             where m.conversation_id = $1::uuid and m.id > $2
+             order by m.id asc
+             limit 100
+            """,
+            conv_id, after,
+        )
+        return [{**dict(r), "created_at": r["created_at"].isoformat()} for r in rows]
